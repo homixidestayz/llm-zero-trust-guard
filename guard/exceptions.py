@@ -27,6 +27,6 @@ class UnauthorizedToolCall(SecurityPolicyViolation):
 
 
 class DataLeakageDetected(SecurityPolicyViolation):
-    """Egress: model output contained secrets, PII, canary, or system-prompt material (OWASP LLM06)."""
+    """Egress: model output contained secrets, PII, canary, or system-prompt material (OWASP LLM02)."""
 
     stage = "egress"

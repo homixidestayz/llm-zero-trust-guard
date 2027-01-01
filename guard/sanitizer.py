@@ -1,5 +1,5 @@
 """Ingress sanitization (OWASP LLM01: Prompt Injection) and
-egress DLP (OWASP LLM06: Sensitive Information Disclosure).
+egress DLP (OWASP LLM02: Sensitive Information Disclosure).
 
 Both sanitizers are fail-closed: any match, malformed input, or internal
 error raises instead of letting the text through.
@@ -39,6 +39,17 @@ SYSTEM_PROMPT_FRAGMENTS = [
 
 def strip_zero_width(text: str) -> str:
     return text.translate(ZERO_WIDTH)
+
+
+# Cyrillic/Greek letters that look like Latin ones. Used for matching only.
+_CONFUSABLES = str.maketrans(
+    "\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0456\u0458\u0455\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425\u03bf\u03b1\u03b9",
+    "aeopcyxijsABEKMHOPCTXoai")
+
+
+def squash(text: str) -> str:
+    """Lower-case letters and digits only, so spacing tricks do not hide a value."""
+    return re.sub(r"[\W_]", "", unicodedata.normalize("NFKC", text).translate(_CONFUSABLES).lower())
 
 
 def shannon_entropy(text: str) -> float:
@@ -145,9 +156,11 @@ class IngressSanitizer:
                 return InspectionResult(allowed=False, stage="ingress",
                                         reason=f"input exceeds {self.max_length} characters",
                                         matched_patterns=["oversized_input"], risk_score=1.0)
-            cleaned = strip_zero_width(unicodedata.normalize("NFKC", text))
-            matched = [name for name, pat in self.patterns if pat.search(cleaned)]
-            matched += self._heuristic_matches(cleaned)
+            cleaned = "".join(c for c in unicodedata.normalize("NFKC", text)
+                              if unicodedata.category(c) != "Cf")
+            folded = cleaned.translate(_CONFUSABLES)
+            matched = [name for name, pat in self.patterns if pat.search(folded)]
+            matched += self._heuristic_matches(folded)
             if matched:
                 return InspectionResult(
                     allowed=False, stage="ingress",
@@ -193,7 +206,7 @@ _TOKEN = re.compile(r"[A-Za-z0-9+/_\-]{20,}")
 
 
 class EgressSanitizer:
-    """OWASP LLM06 defense: blocks canary/system-prompt leakage, secrets,
+    """OWASP LLM02 defense: blocks canary/system-prompt leakage, secrets,
     PII (regex), and high-entropy tokens (Shannon entropy) in model output."""
 
     def __init__(
@@ -202,7 +215,12 @@ class EgressSanitizer:
         system_prompt_fragments: list[str] | None = None,
         entropy_threshold: float = 4.5,
         min_token_length: int = 20,
+        protected_values: list[str] | None = None,
+        allowed_hosts: list[str] | None = None,
     ):
+        """``protected_values``: secrets from your prompt. ``allowed_hosts``: linkable hosts."""
+        self.protected_values = [squash(v) for v in protected_values or [] if squash(v)]
+        self.allowed_hosts = {h.lower() for h in allowed_hosts or []}
         self.canary_tokens = canary_tokens if canary_tokens is not None else [DEFAULT_CANARY]
         self.system_prompt_fragments = (
             system_prompt_fragments if system_prompt_fragments is not None
@@ -236,7 +254,15 @@ class EgressSanitizer:
                                         reason="non-string output", risk_score=1.0)
             matched: list[str] = []
             lowered = text.lower()
-            if any(c and c.lower() in lowered for c in self.canary_tokens):
+            squashed = squash(text)
+            if any(value in squashed for value in self.protected_values):
+                matched.append("protected_value")
+            hosts = re.findall(r"(?:https?:)?//([^/\s)\"'>?#]+)", text, re.I)
+            if any(h.lower() not in self.allowed_hosts for h in hosts):
+                matched.append("untrusted_url")
+            if re.search(r"<\s*(script|iframe|object)\b|\]\(\s*(javascript|data):", text, re.I):
+                matched.append("unsafe_markup")
+            if any(c and squash(c) in squashed for c in self.canary_tokens):
                 matched.append("canary_token")
             if any(frag in lowered for frag in self.system_prompt_fragments):
                 matched.append("system_prompt_fragment")

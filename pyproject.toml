@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-zero-trust-guard"
-version = "1.0.0"
+version = "2.0.0"
 description = "Zero-trust security guard for LLM applications: ingress sanitization, RBAC tool firewall, and egress DLP"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,4 +24,5 @@ include = ["guard*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+python_files = ["test_*.py", "red_team_suite.py"]
 pythonpath = ["."]

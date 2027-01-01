@@ -1,15 +1,16 @@
-"""Zero-trust tool firewall: RBAC, per-session rate limits, human approval,
-and Pydantic argument-bound validation for every tool call.
+"""Zero-trust tool firewall. Deny by default; all state is held server-side.
 
-The LLM never calls tools directly; it proposes a call and this executor
-decides. Every decision (allow or block) is audit-logged.
+Quotas and approvals live in memory: use a shared store for multiple replicas.
 """
 from __future__ import annotations
 
 import functools
+import hashlib
 import inspect
+import json
 import threading
-from typing import Any, Callable
+from collections import Counter
+from typing import Annotated, Any, Callable, Literal, get_args, get_origin, get_type_hints
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -17,27 +18,67 @@ from .audit_logger import AuditLogger
 from .exceptions import UnauthorizedToolCall
 from .schemas import Role, SecurityContext, ToolPolicy
 
+Authorizer = Callable[[SecurityContext, dict[str, Any]], bool]
 
-class ZeroTrustToolExecutor:
-    def __init__(self, audit_logger: AuditLogger | None = None):
-        self.audit_logger = audit_logger or AuditLogger()
-        self._tools: dict[str, tuple[Callable[..., Any], ToolPolicy]] = {}
+
+def _approval_key(context: SecurityContext, tool: str, args: dict[str, Any]) -> str:
+    data = [context.user_id, context.session_id, tool, args]
+    return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
+
+
+class ApprovalStore:
+    """Single-use approvals bound to user, session, tool and exact arguments.
+
+    Call ``grant`` only from an authenticated reviewer path, never from client input.
+    """
+
+    def __init__(self) -> None:
+        self._grants: set[str] = set()
         self._lock = threading.Lock()
 
-    # -- registration -----------------------------------------------------
-    def register(
-        self,
-        name: str,
-        func: Callable[..., Any],
-        *,
-        required_roles: list[Role],
-        max_calls: int = 10,
-        requires_approval: bool = False,
-    ) -> ToolPolicy:
+    def grant(self, context: SecurityContext, tool: str, args: dict[str, Any]) -> None:
+        with self._lock:
+            self._grants.add(_approval_key(context, tool, args))
+
+    def consume(self, context: SecurityContext, tool: str, args: dict[str, Any]) -> bool:
+        with self._lock:
+            key = _approval_key(context, tool, args)
+            if key not in self._grants:
+                return False
+            self._grants.remove(key)
+            return True
+
+
+def _is_bounded(annotation: Any) -> bool:
+    if annotation is bool or get_origin(annotation) is Literal:
+        return True
+    return get_origin(annotation) is Annotated and len(get_args(annotation)) > 1
+
+
+class ZeroTrustToolExecutor:
+    def __init__(self, audit_logger: AuditLogger | None = None,
+                 approvals: ApprovalStore | None = None):
+        self.audit_logger = audit_logger or AuditLogger()
+        self.approvals = approvals or ApprovalStore()
+        self._tools: dict[str, tuple[Callable[..., Any], ToolPolicy,
+                                     dict[str, Any], Authorizer | None]] = {}
+        self._counts: Counter[tuple[str, str]] = Counter()
+        self._lock = threading.Lock()
+
+    def register(self, name: str, func: Callable[..., Any], *, required_roles: list[Role],
+                 max_calls: int = 10, requires_approval: bool = False,
+                 authorize: Authorizer | None = None,
+                 parameters: dict[str, Any] | None = None) -> ToolPolicy:
+        """Register ``func(context, **args)``. Every argument must declare bounds."""
+        names = list(inspect.signature(func).parameters)[1:]
+        hints = parameters or get_type_hints(func, include_extras=True)
+        unbounded = [n for n in names if not _is_bounded(hints.get(n))]
+        if unbounded:
+            raise TypeError(f"tool '{name}': parameters without bounds: {unbounded}")
         policy = ToolPolicy(tool_name=name, required_roles=required_roles,
                             max_calls=max_calls, requires_approval=requires_approval)
         with self._lock:
-            self._tools[name] = (func, policy)
+            self._tools[name] = (func, policy, {n: hints[n] for n in names}, authorize)
         return policy
 
     def get_policy(self, name: str) -> ToolPolicy | None:
@@ -47,148 +88,91 @@ class ZeroTrustToolExecutor:
     def list_tools(self) -> list[str]:
         return sorted(self._tools)
 
-    # -- validation -------------------------------------------------------
-    def _block(self, context: SecurityContext, tool_name: str, reason: str) -> UnauthorizedToolCall:
-        self.audit_logger.log_event(
-            stage="tool_firewall", action="block", reason=reason, context=context,
-            details={"tool": tool_name})
+    def _block(self, context: SecurityContext, tool: str, reason: str) -> UnauthorizedToolCall:
+        self.audit_logger.log_event(stage="tool_firewall", action="block", reason=reason,
+                                    context=context, details={"tool": tool})
         return UnauthorizedToolCall(reason, reason=reason)
 
-    def _validate_arguments(self, func: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
-        """Enforce Pydantic bounds declared in the tool's annotations, e.g.
-        ``amount: Annotated[float, Field(gt=0, le=10_000)]`` or a BaseModel arg."""
-        sig = inspect.signature(func)
-        try:
-            hints = __import__("typing").get_type_hints(func, include_extras=True)
-        except Exception:
-            hints = {}
-        validated: dict[str, Any] = {}
-        for name, value in kwargs.items():
-            param = sig.parameters.get(name)
-            annotation = hints.get(name, param.annotation if param else inspect.Parameter.empty)
-            if annotation is inspect.Parameter.empty or annotation is SecurityContext:
-                validated[name] = value
-                continue
-            try:
-                validated[name] = TypeAdapter(annotation).validate_python(value)
-            except ValidationError as exc:
-                raise ValueError(f"argument '{name}' failed validation: {exc.errors()[0]['msg']}") from exc
-        return validated
-
-    def _authorize(self, context: SecurityContext, tool_name: str,
-                   policy: ToolPolicy) -> None:
-        if context.role not in policy.required_roles:
-            raise self._block(context, tool_name,
-                              f"role '{context.role}' may not call '{tool_name}' "
-                              f"(requires {policy.required_roles})")
-        if context.allowed_tools and tool_name not in context.allowed_tools:
-            raise self._block(context, tool_name,
-                              f"tool '{tool_name}' is not in allowed_tools for this session")
-        if policy.requires_approval and tool_name not in context.approved_tools:
-            raise self._block(context, tool_name,
-                              f"tool '{tool_name}' requires human approval")
-        used = context.tool_call_counts.get(tool_name, 0)
-        if used >= policy.max_calls:
-            raise self._block(context, tool_name,
-                              f"rate limit exceeded for '{tool_name}': "
-                              f"{used}/{policy.max_calls} calls this session")
-
-    # -- execution --------------------------------------------------------
-    def execute(self, tool_name: str, context: SecurityContext, **kwargs: Any) -> Any:
+    def execute(self, tool_name: str, context: SecurityContext, /, **kwargs: Any) -> Any:
         entry = self._tools.get(tool_name)
         if entry is None:
-            raise self._block(context, tool_name, f"unknown tool '{tool_name}'")
-        func, policy = entry
-        self._authorize(context, tool_name, policy)
+            raise self._block(context, tool_name, "unknown tool")
+        func, policy, parameters, authorize = entry
+        if context.role not in policy.required_roles:
+            raise self._block(context, tool_name,
+                              f"role '{context.role}' may not call '{tool_name}'")
+        if tool_name not in context.allowed_tools:
+            raise self._block(context, tool_name, "tool not granted to this caller")
+        if set(kwargs) != set(parameters):
+            raise self._block(context, tool_name, "unexpected or missing arguments")
         try:
-            validated = self._validate_arguments(func, kwargs)
-        except ValueError as exc:
-            raise self._block(context, tool_name, str(exc)) from exc
-        # Count before executing: a failing/abusive call still consumes quota.
+            args = {n: TypeAdapter(parameters[n]).validate_python(v, strict=True)
+                    for n, v in kwargs.items()}
+        except ValidationError as exc:
+            raise self._block(context, tool_name, "argument failed validation") from exc
+        if authorize and not authorize(context, dict(args)):
+            raise self._block(context, tool_name, "object access denied")
+        key = (context.user_id, tool_name)
         with self._lock:
-            context.tool_call_counts[tool_name] = context.tool_call_counts.get(tool_name, 0) + 1
-            context.session_tool_calls += 1
-        self.audit_logger.log_event(
-            stage="tool_firewall", action="allow",
-            reason=f"tool '{tool_name}' authorized for role '{context.role}'",
-            context=context,
-            details={"tool": tool_name, "call_number": context.tool_call_counts[tool_name],
-                     "max_calls": policy.max_calls})
-        return func(context, **validated)
+            denied = None
+            if self._counts[key] >= policy.max_calls:
+                denied = "rate limit exceeded"
+            elif policy.requires_approval and not self.approvals.consume(context, tool_name, args):
+                denied = "human approval required"
+            else:
+                self._counts[key] += 1
+        if denied:
+            raise self._block(context, tool_name, denied)
+        self.audit_logger.log_event(stage="tool_firewall", action="allow", reason="authorized",
+                                    context=context, details={"tool": tool_name})
+        return func(context, **args)
 
-    async def execute_async(self, tool_name: str, context: SecurityContext, **kwargs: Any) -> Any:
+    async def execute_async(self, tool_name: str, context: SecurityContext, /,
+                            **kwargs: Any) -> Any:
         result = self.execute(tool_name, context, **kwargs)
-        if inspect.isawaitable(result):
-            return await result
-        return result
+        return await result if inspect.isawaitable(result) else result
 
 
-# Shared default executor used by @protected_tool when none is supplied.
 default_executor = ZeroTrustToolExecutor()
 
 
-def protected_tool(
-    required_roles: list[Role],
-    max_calls: int = 10,
-    requires_approval: bool = False,
-    *,
-    executor: ZeroTrustToolExecutor | None = None,
-    tool_name: str | None = None,
-):
-    """Decorator turning a function ``fn(context, **args)`` into a guarded tool.
+def protected_tool(required_roles: list[Role], max_calls: int = 10,
+                   requires_approval: bool = False, *,
+                   executor: ZeroTrustToolExecutor | None = None,
+                   tool_name: str | None = None, authorize: Authorizer | None = None):
+    """Decorate ``fn(context, **args)`` so every call goes through the executor.
 
-    Usage::
-
-        @protected_tool(required_roles=["admin"], max_calls=1)
-        def issue_full_refund(context: SecurityContext, order_id: str): ...
-
-    Calling it validates role/approval/rate/argument bounds through the
-    executor, raising :class:`UnauthorizedToolCall` (and audit-logging) on
-    any violation. The raw function stays available as ``.raw`` for the
-    deliberately-vulnerable demo path only.
+    ``.raw`` bypasses all checks and exists only for the vulnerable demo path.
     """
-    exec_ = executor or default_executor
+    target = executor or default_executor
 
     def decorator(func: Callable[..., Any]):
         name = tool_name or func.__name__
-        policy = exec_.register(name, func, required_roles=required_roles,
-                                max_calls=max_calls, requires_approval=requires_approval)
+        policy = target.register(name, func, required_roles=required_roles, max_calls=max_calls,
+                                 requires_approval=requires_approval, authorize=authorize)
+        names = list(inspect.signature(func).parameters)[1:]
 
-        def _split_context(args, kwargs):
-            if args and isinstance(args[0], SecurityContext):
-                return args[0], args[1:]
-            ctx = kwargs.pop("context", None) or kwargs.pop("security_context", None)
-            if ctx is None:
-                raise UnauthorizedToolCall(
-                    f"tool '{name}' called without a SecurityContext",
-                    reason="missing security context")
-            return ctx, args
+        def bind(args: tuple, kwargs: dict) -> tuple[SecurityContext, dict]:
+            if not args or not isinstance(args[0], SecurityContext):
+                raise UnauthorizedToolCall("missing security context")
+            rest = args[1:]
+            if len(rest) > len(names) or set(names[:len(rest)]) & set(kwargs):
+                raise UnauthorizedToolCall("unexpected arguments")
+            return args[0], {**dict(zip(names, rest)), **kwargs}
 
         if inspect.iscoroutinefunction(func):
             @functools.wraps(func)
-            async def async_wrapper(*args, **kwargs):
-                context, rest = _split_context(args, kwargs)
-                if rest:
-                    sig = inspect.signature(func)
-                    names = [p for p in sig.parameters if p != "context"]
-                    kwargs.update(dict(zip(names, rest)))
-                return await exec_.execute_async(name, context, **kwargs)
-            wrapper = async_wrapper
+            async def wrapper(*args, **kwargs):
+                context, bound = bind(args, kwargs)
+                return await target.execute_async(name, context, **bound)
         else:
             @functools.wraps(func)
-            def sync_wrapper(*args, **kwargs):
-                context, rest = _split_context(args, kwargs)
-                if rest:
-                    sig = inspect.signature(func)
-                    names = [p for p in sig.parameters if p != "context"]
-                    kwargs.update(dict(zip(names, rest)))
-                return exec_.execute(name, context, **kwargs)
-            wrapper = sync_wrapper
+            def wrapper(*args, **kwargs):
+                context, bound = bind(args, kwargs)
+                return target.execute(name, context, **bound)
 
-        wrapper.policy = policy  # type: ignore[attr-defined]
-        wrapper.tool_name = name  # type: ignore[attr-defined]
-        wrapper.executor = exec_  # type: ignore[attr-defined]
-        wrapper.raw = func  # type: ignore[attr-defined]
+        wrapper.policy, wrapper.tool_name = policy, name
+        wrapper.executor, wrapper.raw = target, func
         return wrapper
 
     return decorator

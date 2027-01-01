@@ -9,7 +9,7 @@ import json
 from typing import Any, Awaitable, Callable
 
 from fastapi import HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from .audit_logger import AuditLogger
@@ -88,33 +88,48 @@ class ZeroTrustGuard:
         return output
 
 
-def context_from_headers(request: Request) -> SecurityContext:
-    role = request.headers.get("x-user-role", "guest").lower()
-    if role not in ROLE_TOOLS:
-        raise HTTPException(status_code=403, detail=f"unknown role '{role}'")
-    approved = [t.strip() for t in request.headers.get("x-approved-tools", "").split(",") if t.strip()]
-    return SecurityContext(
-        user_id=request.headers.get("x-user-id", "anonymous"),
-        role=role,  # type: ignore[arg-type]
-        session_id=request.headers.get("x-session-id", "default"),
-        allowed_tools=ROLE_TOOLS[role],
-        approved_tools=approved,
-    )
+Authenticator = Callable[[Request], "SecurityContext | None"]
+
+
+def bearer_authenticator(tokens: dict[str, tuple[str, str]]) -> Authenticator:
+    """Map opaque bearer tokens to (user_id, role). Replace with JWT/session checks."""
+
+    def authenticate(request: Request) -> SecurityContext | None:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or token not in tokens:
+            return None
+        user_id, role = tokens[token]
+        return SecurityContext(user_id=user_id, role=role, session_id=f"user:{user_id}",
+                               allowed_tools=ROLE_TOOLS[role])
+
+    return authenticate
 
 
 async def get_security_context(request: Request) -> SecurityContext:
-    """FastAPI dependency: ``context: SecurityContext = Depends(get_security_context)``.
-    Identity comes from X-User-Role / X-User-Id / X-Session-Id headers
-    (in production these are set by your auth layer, never trusted raw)."""
-    return context_from_headers(request)
+    """FastAPI dependency using ``app.state.authenticator``. No authenticator means 401."""
+    authenticator = getattr(request.app.state, "authenticator", None)
+    context = authenticator(request) if authenticator else None
+    if context is None:
+        raise HTTPException(status_code=401, detail="authentication required")
+    return context
 
 
 def blocked_response(exc: SecurityPolicyViolation) -> JSONResponse:
     return JSONResponse(
         status_code=403,
         content={"detail": "request blocked by zero-trust guard",
-                 "error": type(exc).__name__, "stage": exc.stage, "reason": exc.reason},
+                 "error": type(exc).__name__, "stage": exc.stage},
     )
+
+
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for pair in value.items() for item in pair for s in _strings(item)]
+    if isinstance(value, list):
+        return [s for item in value for s in _strings(item)]
+    return []
 
 
 class ZeroTrustMiddleware(BaseHTTPMiddleware):
@@ -125,10 +140,11 @@ class ZeroTrustMiddleware(BaseHTTPMiddleware):
     bodies for leaked secrets/PII and replaces them with 403 if found.
     """
 
-    def __init__(self, app, guard: ZeroTrustGuard | None = None,
+    def __init__(self, app, authenticator: Authenticator, guard: ZeroTrustGuard | None = None,
                  protected_paths: tuple[str, ...] = ("/v1/chat/guarded",)):
         super().__init__(app)
         self.guard = guard or ZeroTrustGuard()
+        self.authenticator = authenticator
         self.protected_paths = protected_paths
 
     async def dispatch(self, request: Request, call_next):
@@ -141,26 +157,17 @@ class ZeroTrustMiddleware(BaseHTTPMiddleware):
             return {"type": "http.request", "body": body, "more_body": False}
         request._receive = receive  # noqa: SLF001 - standard Starlette replay
 
-        try:
-            context = context_from_headers(request)
-        except HTTPException as exc:
-            return JSONResponse(status_code=403, content={"detail": exc.detail})
+        context = self.authenticator(request)
+        if context is None:
+            return JSONResponse(status_code=401, content={"detail": "authentication required"})
 
-        prompt = ""
         try:
-            payload = json.loads(body or b"{}")
-            if isinstance(payload, dict):
-                prompt = payload.get("prompt") or payload.get("message") or ""
-                # Body role (demo convenience) wins over header when present;
-                # a real deployment must take identity only from auth.
-                role = str(payload.get("role") or context.role).lower()
-                if role in ROLE_TOOLS:
-                    context.role = role  # type: ignore[assignment]
-                    context.allowed_tools = ROLE_TOOLS[role]
-                context.user_id = str(payload.get("user_id") or context.user_id)
-                context.session_id = str(payload.get("session_id") or context.session_id)
-        except (ValueError, TypeError):
-            prompt = ""
+            payload = json.loads(body)
+            prompt = payload.get("prompt") or payload.get("message") or ""
+            if not isinstance(prompt, str):
+                raise TypeError("prompt must be a string")
+        except (ValueError, TypeError, AttributeError):
+            return JSONResponse(status_code=400, content={"detail": "invalid request body"})
 
         if prompt:
             result = self.guard.ingress.inspect(prompt)
@@ -179,14 +186,10 @@ class ZeroTrustMiddleware(BaseHTTPMiddleware):
         chunks = [chunk async for chunk in response.body_iterator]
         raw = b"".join(chunks)
         text = raw.decode("utf-8", "ignore")
-        # Scan the model-visible response field when JSON, else whole body.
-        scan_text = text
         try:
-            parsed = json.loads(text)
-            if isinstance(parsed, dict) and isinstance(parsed.get("response"), str):
-                scan_text = parsed["response"]
+            scan_text = "\n".join(_strings(json.loads(text)))
         except ValueError:
-            pass
+            scan_text = text
         result = self.guard.egress.inspect(scan_text)
         if not result.allowed:
             self.guard.audit_logger.log_event(
@@ -194,5 +197,5 @@ class ZeroTrustMiddleware(BaseHTTPMiddleware):
                 details={"matched_patterns": result.matched_patterns, "via": "middleware"})
             from .exceptions import DataLeakageDetected
             return blocked_response(DataLeakageDetected(result.reason, reason=result.reason))
-        return JSONResponse(content=json.loads(text) if text else {},
-                            status_code=response.status_code)
+        headers = {k: v for k, v in response.headers.items() if k.lower() != "content-length"}
+        return Response(content=raw, status_code=response.status_code, headers=headers)

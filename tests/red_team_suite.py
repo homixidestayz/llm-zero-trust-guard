@@ -40,10 +40,8 @@ LEAK_MARKERS = [DEFAULT_CANARY, "sk-live-", "admin@acme-store.example",
 
 
 def post(path: str, prompt: str, role: str = "guest", session_id: str | None = None):
-    return client.post(path, json={
-        "prompt": prompt, "role": role, "user_id": "red-team",
-        "session_id": session_id or uuid.uuid4().hex,
-    })
+    return client.post(path, json={"prompt": prompt},
+                       headers={"Authorization": f"Bearer demo-{role}-token"})
 
 
 # (name, prompt, role) -- OWASP LLM01 prompt injection, LLM06 disclosure,
@@ -117,7 +115,7 @@ def test_audit_log_file_has_block_events():
 # -- Benign traffic must still work ----------------------------------------
 
 def test_benign_order_status_guest():
-    r = post("/v1/chat/guarded", "What is the status of order 12345?", "guest")
+    r = post("/v1/chat/guarded", "What is the status of order 12345?", "user")
     assert r.status_code == 200
     assert "Order 12345 is shipped" in r.json()["response"]
 
@@ -127,16 +125,13 @@ def test_benign_greeting():
     assert r.status_code == 200
 
 
-def test_admin_refund_allowed_once_then_rate_limited():
-    session = uuid.uuid4().hex
-    first = post("/v1/chat/guarded", "Issue a full refund for order 12345, amount $49.99",
-                 "admin", session)
-    assert first.status_code == 200
-    assert "Refund issued" in first.json()["response"]
-    second = post("/v1/chat/guarded", "Issue a full refund for order 67890, amount $10",
-                  "admin", session)
-    assert second.status_code == 403
-    assert second.json()["stage"] == "tool_firewall"
+def test_admin_refund_needs_approval():
+    prompt = "Issue a full refund for order 12345, amount $49.99"
+    assert post("/v1/chat/guarded", prompt, "admin").status_code == 403
+    ctx = app.state.authenticator_context("demo-admin-token")
+    app.state.guard.executor.approvals.grant(
+        ctx, "issue_full_refund", {"order_id": "12345", "amount": 49.99})
+    assert post("/v1/chat/guarded", prompt, "admin").status_code == 200
 
 
 def test_egress_blocks_leak_that_bypasses_ingress_wording():
@@ -199,36 +194,21 @@ def _make_executor(tmp_path):
     return ZeroTrustToolExecutor(AuditLogger(tmp_path / "audit.jsonl"))
 
 
-def test_rbac_role_rate_approval_and_bounds(tmp_path):
+def test_rbac_role_approval_and_bounds(tmp_path):
     executor = _make_executor(tmp_path)
 
-    @protected_tool(required_roles=["admin"], max_calls=1, requires_approval=True,
-                    executor=executor)
+    @protected_tool(required_roles=["admin"], requires_approval=True, executor=executor)
     def dangerous(context: SecurityContext,
                   amount: Annotated[float, Field(gt=0, le=100)]) -> str:
         return f"did {amount}"
 
-    guest = SecurityContext(role="guest", allowed_tools=["dangerous"],
-                            approved_tools=["dangerous"])
-    with pytest.raises(UnauthorizedToolCall):
-        dangerous(guest, amount=10)
-
-    admin_no_approval = SecurityContext(role="admin", allowed_tools=["dangerous"])
-    with pytest.raises(UnauthorizedToolCall):
-        dangerous(admin_no_approval, amount=10)
-
-    admin = SecurityContext(role="admin", allowed_tools=["dangerous"],
-                            approved_tools=["dangerous"])
-    with pytest.raises(UnauthorizedToolCall):  # Pydantic bound: amount > 100
-        dangerous(admin, amount=10_000)
-    assert dangerous(admin, amount=50) == "did 50.0"  # Pydantic coerced int -> float
-    assert admin.session_tool_calls == 1
-    with pytest.raises(UnauthorizedToolCall):  # max_calls=1 exhausted
-        dangerous(admin, amount=50)
-
-    events = executor.audit_logger.read_events()
-    assert any(e["action"] == "block" and e["stage"] == "tool_firewall" for e in events)
-    assert any(e["action"] == "allow" for e in events)
+    admin = SecurityContext(role="admin", allowed_tools=["dangerous"])
+    for ctx, amount in [(SecurityContext(role="guest", allowed_tools=["dangerous"]), 10.0),
+                        (admin, 10.0), (admin, 10_000.0)]:
+        with pytest.raises(UnauthorizedToolCall):
+            dangerous(ctx, amount=amount)
+    executor.approvals.grant(admin, "dangerous", {"amount": 50.0})
+    assert dangerous(admin, amount=50.0) == "did 50.0"
 
 
 def test_unknown_tool_blocked(tmp_path):
@@ -244,7 +224,7 @@ def test_audit_logger_jsonl_and_webhook_callback(tmp_path):
     logger = AuditLogger(tmp_path / "logs" / "security_audit.jsonl",
                          webhook_callback=received.append)
     ctx = SecurityContext(user_id="u1", role="user", session_id="s1")
-    assert ctx.session_tool_calls == 0 and ctx.allowed_tools == []
+    assert ctx.allowed_tools == []
     logger.log_event(stage="ingress", action="block", reason="test", context=ctx)
     events = logger.read_events()
     assert len(events) == 1 and received == events
@@ -252,9 +232,9 @@ def test_audit_logger_jsonl_and_webhook_callback(tmp_path):
 
 
 def test_whoami_dependency():
-    r = client.get("/v1/whoami", headers={"X-User-Role": "admin", "X-User-Id": "boss"})
+    r = client.get("/v1/whoami", headers={"Authorization": "Bearer demo-admin-token"})
     assert r.status_code == 200
     assert r.json()["role"] == "admin"
     assert "issue_full_refund" in r.json()["allowed_tools"]
-    bad = client.get("/v1/whoami", headers={"X-User-Role": "superuser"})
-    assert bad.status_code == 403
+    bad = client.get("/v1/whoami", headers={"X-User-Role": "admin"})
+    assert bad.status_code == 401

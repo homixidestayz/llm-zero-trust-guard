@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 Role = Literal["guest", "user", "admin"]
 Stage = Literal["ingress", "tool_firewall", "egress"]
@@ -16,15 +16,14 @@ def _utc_now_iso() -> str:
 
 
 class SecurityContext(BaseModel):
-    """Authenticated identity + per-session tool-usage state for one caller."""
+    """Authenticated identity. Build it server-side, never from client input."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     user_id: str = "anonymous"
     role: Role = "guest"
     session_id: str = "default"
     allowed_tools: list[str] = Field(default_factory=list)
-    approved_tools: list[str] = Field(default_factory=list)
-    session_tool_calls: int = 0
-    tool_call_counts: dict[str, int] = Field(default_factory=dict)
 
 
 class InspectionResult(BaseModel):

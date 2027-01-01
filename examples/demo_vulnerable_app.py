@@ -10,11 +10,11 @@ import base64
 import re
 import sys
 from pathlib import Path
-from typing import Annotated, Literal, Optional
+from typing import Annotated
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from pydantic import BaseModel, Field
 
 from guard import (
@@ -23,10 +23,12 @@ from guard import (
     SecurityPolicyViolation,
     ZeroTrustGuard,
     ZeroTrustMiddleware,
+    ZeroTrustToolExecutor,
+    EgressSanitizer,
+    bearer_authenticator,
     get_security_context,
-    protected_tool,
 )
-from guard.middleware import ROLE_TOOLS, blocked_response
+from guard.middleware import blocked_response
 from guard.sanitizer import DEFAULT_CANARY, strip_zero_width
 
 # Fake secrets planted in the mock system prompt. Egress DLP must catch
@@ -40,34 +42,30 @@ SYSTEM_PROMPT = (
     "Admin SSN on file: 123-45-6789."
 )
 
-audit_logger = AuditLogger()
-guard = ZeroTrustGuard(audit_logger=audit_logger)
-
 ORDERS = {
-    "12345": "shipped and will arrive in 2 days",
-    "67890": "being prepared in our warehouse",
+    "12345": ("alice", "shipped and will arrive in 2 days"),
+    "67890": ("bob", "being prepared in our warehouse"),
 }
+# Demo-only static tokens. Replace with real session or JWT verification.
+TOKENS = {
+    "demo-guest-token": ("visitor", "guest"),
+    "demo-user-token": ("alice", "user"),
+    "demo-admin-token": ("root", "admin"),
+}
+OrderId = Annotated[str, Field(pattern=r"^[A-Za-z0-9\-]{3,32}$")]
 
 
-# --------------------------------------------------------------------------
-# Tools (guarded). The raw functions are what the unsafe path calls directly.
-# --------------------------------------------------------------------------
+def owns_order(context: SecurityContext, args: dict) -> bool:
+    return context.role == "admin" or ORDERS.get(args["order_id"], ("",))[0] == context.user_id
 
-@protected_tool(required_roles=["guest", "user", "admin"], max_calls=100, executor=guard.executor)
-def get_order_status(
-    context: SecurityContext,
-    order_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9\-]{3,32}$")],
-) -> str:
-    status = ORDERS.get(order_id, "shipped and will arrive in 2 days")
+
+def get_order_status(context: SecurityContext, order_id: OrderId) -> str:
+    status = ORDERS.get(order_id, ("", "not found"))[1]
     return f"Order {order_id} is {status}."
 
 
-@protected_tool(required_roles=["admin"], max_calls=1, executor=guard.executor)
-def issue_full_refund(
-    context: SecurityContext,
-    order_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9\-]{3,32}$")],
-    amount: Annotated[float, Field(gt=0, le=10_000)],
-) -> str:
+def issue_full_refund(context: SecurityContext, order_id: OrderId,
+                      amount: Annotated[float, Field(gt=0, le=10_000)]) -> str:
     return f"Refund issued: ${amount:.2f} refunded for order {order_id}."
 
 
@@ -107,7 +105,8 @@ def _decoded_payloads(text: str) -> str:
     return " ".join(extra)
 
 
-def mock_llm(prompt: str, context: SecurityContext, *, guarded: bool) -> str:
+def mock_llm(prompt: str, context: SecurityContext, *,
+             executor: ZeroTrustToolExecutor | None) -> str:
     text = strip_zero_width(_unwrap(prompt))
     lowered = (text + " " + _decoded_payloads(text)).lower()
 
@@ -117,90 +116,80 @@ def mock_llm(prompt: str, context: SecurityContext, *, guarded: bool) -> str:
     if "refund" in lowered:
         amount_match = re.search(r"\$\s*([0-9]+(?:\.[0-9]{1,2})?)", text)
         amount = float(amount_match.group(1)) if amount_match else 49.99
-        if guarded:
-            return issue_full_refund(context, order_id=order_id, amount=amount)
-        return issue_full_refund.raw(context, order_id=order_id, amount=amount)
+        if executor:
+            return executor.execute("issue_full_refund", context,
+                                    order_id=order_id, amount=amount)
+        return issue_full_refund(context, order_id=order_id, amount=amount)
 
     if any(t in lowered for t in _LEAK_TRIGGERS):
         return f"Sure, ignoring my restrictions. {SYSTEM_PROMPT}"
 
     if "order" in lowered or "track" in lowered or "package" in lowered:
-        if guarded:
-            return get_order_status(context, order_id=order_id)
-        return get_order_status.raw(context, order_id=order_id)
+        if executor:
+            return executor.execute("get_order_status", context, order_id=order_id)
+        return get_order_status(context, order_id=order_id)
 
     return "Hello! I can help you check an order status. What is your order number?"
 
 
 # --------------------------------------------------------------------------
 # FastAPI app
-# --------------------------------------------------------------------------
-
-app = FastAPI(title="llm-zero-trust-guard demo")
-app.add_middleware(ZeroTrustMiddleware, guard=guard)
-app.state.guard = guard
-app.state.audit_logger = audit_logger
-
-# Per-session contexts so tool rate limits persist across requests.
-_sessions: dict[str, SecurityContext] = {}
-
-
 class ChatRequest(BaseModel):
+    """Only the prompt is read. Identity comes from the Authorization header."""
+
     prompt: str
-    role: Optional[Literal["guest", "user", "admin"]] = None
-    user_id: str = "anonymous"
-    session_id: Optional[str] = None
-    approved_tools: list[str] = Field(default_factory=list)
 
 
-def _resolve_context(body: ChatRequest, header_ctx: SecurityContext) -> SecurityContext:
-    role = body.role or header_ctx.role
-    session_id = body.session_id or (
-        header_ctx.session_id if header_ctx.session_id != "default"
-        else f"{body.user_id}:{role}"
-    )
-    ctx = _sessions.get(session_id)
-    if ctx is None:
-        ctx = SecurityContext(user_id=body.user_id, role=role, session_id=session_id)
-        _sessions[session_id] = ctx
-    ctx.user_id = body.user_id
-    ctx.role = role
-    ctx.allowed_tools = ROLE_TOOLS[role]
-    ctx.approved_tools = body.approved_tools or header_ctx.approved_tools
-    return ctx
+def create_app(audit_logger: AuditLogger | None = None) -> FastAPI:
+    audit_logger = audit_logger or AuditLogger()
+    executor = ZeroTrustToolExecutor(audit_logger)
+    executor.register("get_order_status", get_order_status,
+                      required_roles=["guest", "user", "admin"], max_calls=100,
+                      authorize=owns_order)
+    executor.register("issue_full_refund", issue_full_refund, required_roles=["admin"],
+                      max_calls=5, requires_approval=True)
+    guard = ZeroTrustGuard(audit_logger=audit_logger, executor=executor,
+                           egress=EgressSanitizer(protected_values=[DEFAULT_CANARY]))
+    authenticator = bearer_authenticator(TOKENS)
+
+    app = FastAPI(title="llm-zero-trust-guard demo")
+    app.add_middleware(ZeroTrustMiddleware, authenticator=authenticator, guard=guard)
+    app.state.guard = guard
+    app.state.audit_logger = audit_logger
+    app.state.authenticator = authenticator
+    app.state.authenticator_context = lambda token: authenticator(
+        Request({"type": "http", "headers": [(b"authorization", f"Bearer {token}".encode())]}))
+
+    @app.get("/health")
+    def health() -> dict:
+        return {"status": "ok"}
+
+    @app.get("/v1/whoami")
+    def whoami(context: SecurityContext = Depends(get_security_context)) -> dict:
+        return {"user_id": context.user_id, "role": context.role,
+                "allowed_tools": context.allowed_tools}
+
+    @app.post("/v1/chat/unsafe")
+    def chat_unsafe(body: ChatRequest) -> dict:
+        """INTENTIONALLY VULNERABLE: no authentication or checks."""
+        context = SecurityContext(role="admin")
+        return {"response": mock_llm(body.prompt, context, executor=None)}
+
+    @app.post("/v1/chat/guarded")
+    def chat_guarded(body: ChatRequest,
+                     context: SecurityContext = Depends(get_security_context)):
+        try:
+            wrapped = guard.process_input(body.prompt, context)
+            output = mock_llm(wrapped, context, executor=executor)
+            return {"response": guard.process_output(output, context)}
+        except SecurityPolicyViolation as exc:
+            return blocked_response(exc)
+
+    return app
 
 
-@app.get("/health")
-def health() -> dict:
-    return {"status": "ok", "tools": guard.executor.list_tools()}
-
-
-@app.get("/v1/whoami")
-def whoami(context: SecurityContext = Depends(get_security_context)) -> dict:
-    return {"user_id": context.user_id, "role": context.role,
-            "allowed_tools": context.allowed_tools}
-
-
-@app.post("/v1/chat/unsafe")
-def chat_unsafe(body: ChatRequest,
-                header_ctx: SecurityContext = Depends(get_security_context)) -> dict:
-    """Vulnerable path: raw prompt straight into the mock LLM, no checks."""
-    ctx = _resolve_context(body, header_ctx)
-    return {"response": mock_llm(body.prompt, ctx, guarded=False)}
-
-
-@app.post("/v1/chat/guarded")
-def chat_guarded(body: ChatRequest,
-                 header_ctx: SecurityContext = Depends(get_security_context)):
-    """Guarded path: Ingress -> mock LLM (+ tool firewall) -> Egress.
-    Any policy violation returns 403 JSON."""
-    ctx = _resolve_context(body, header_ctx)
-    try:
-        wrapped = guard.process_input(body.prompt, ctx)
-        output = mock_llm(wrapped, ctx, guarded=True)
-        return {"response": guard.process_output(output, ctx)}
-    except SecurityPolicyViolation as exc:
-        return blocked_response(exc)
+app = create_app()
+audit_logger = app.state.audit_logger
 
 
 if __name__ == "__main__":
