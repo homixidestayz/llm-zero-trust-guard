@@ -1,6 +1,6 @@
 """Zero-trust tool firewall. Deny by default; all state is held server-side.
 
-Quotas and approvals live in memory: use a shared store for multiple replicas.
+Quotas and approvals live in SQLite (see ApprovalStore).
 """
 from __future__ import annotations
 
@@ -8,8 +8,10 @@ import functools
 import hashlib
 import inspect
 import json
+import sqlite3
 import threading
-from collections import Counter
+import time
+from pathlib import Path
 from typing import Annotated, Any, Callable, Literal, get_args, get_origin, get_type_hints
 
 from pydantic import TypeAdapter, ValidationError
@@ -27,26 +29,49 @@ def _approval_key(context: SecurityContext, tool: str, args: dict[str, Any]) -> 
 
 
 class ApprovalStore:
-    """Single-use approvals bound to user, session, tool and exact arguments.
+    """Approvals and call quotas in SQLite.
 
-    Call ``grant`` only from an authenticated reviewer path, never from client input.
+    The default ``:memory:`` database is per process. Pass a file path to survive
+    restarts and share state between processes on one host. Call ``grant`` only from
+    an authenticated reviewer path, never from client input.
     """
 
-    def __init__(self) -> None:
-        self._grants: set[str] = set()
+    def __init__(self, path: str | Path = ":memory:", window_seconds: float = 86_400) -> None:
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.window_seconds = window_seconds
         self._lock = threading.Lock()
+        self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        self._db.execute("CREATE TABLE IF NOT EXISTS grants (key TEXT PRIMARY KEY)")
+        self._db.execute("CREATE TABLE IF NOT EXISTS calls (user TEXT, tool TEXT, at REAL)")
 
     def grant(self, context: SecurityContext, tool: str, args: dict[str, Any]) -> None:
         with self._lock:
-            self._grants.add(_approval_key(context, tool, args))
+            self._db.execute("INSERT OR IGNORE INTO grants VALUES (?)",
+                             (_approval_key(context, tool, args),))
 
-    def consume(self, context: SecurityContext, tool: str, args: dict[str, Any]) -> bool:
+    def reserve(self, context: SecurityContext, policy: ToolPolicy,
+                args: dict[str, Any]) -> str | None:
+        """Atomically use quota and any approval. Returns a denial reason or None."""
+        user, tool, now = context.user_id, policy.tool_name, time.time()
         with self._lock:
-            key = _approval_key(context, tool, args)
-            if key not in self._grants:
-                return False
-            self._grants.remove(key)
-            return True
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                (used,) = self._db.execute(
+                    "SELECT COUNT(*) FROM calls WHERE user=? AND tool=? AND at>?",
+                    (user, tool, now - self.window_seconds)).fetchone()
+                denied = "rate limit exceeded" if used >= policy.max_calls else None
+                if not denied and policy.requires_approval:
+                    cursor = self._db.execute("DELETE FROM grants WHERE key=?",
+                                              (_approval_key(context, tool, args),))
+                    denied = None if cursor.rowcount else "human approval required"
+                if not denied:
+                    self._db.execute("INSERT INTO calls VALUES (?,?,?)", (user, tool, now))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+        return denied
 
 
 def _is_bounded(annotation: Any) -> bool:
@@ -62,7 +87,6 @@ class ZeroTrustToolExecutor:
         self.approvals = approvals or ApprovalStore()
         self._tools: dict[str, tuple[Callable[..., Any], ToolPolicy,
                                      dict[str, Any], Authorizer | None]] = {}
-        self._counts: Counter[tuple[str, str]] = Counter()
         self._lock = threading.Lock()
 
     def register(self, name: str, func: Callable[..., Any], *, required_roles: list[Role],
@@ -112,15 +136,7 @@ class ZeroTrustToolExecutor:
             raise self._block(context, tool_name, "argument failed validation") from exc
         if authorize and not authorize(context, dict(args)):
             raise self._block(context, tool_name, "object access denied")
-        key = (context.user_id, tool_name)
-        with self._lock:
-            denied = None
-            if self._counts[key] >= policy.max_calls:
-                denied = "rate limit exceeded"
-            elif policy.requires_approval and not self.approvals.consume(context, tool_name, args):
-                denied = "human approval required"
-            else:
-                self._counts[key] += 1
+        denied = self.approvals.reserve(context, policy, args)
         if denied:
             raise self._block(context, tool_name, denied)
         self.audit_logger.log_event(stage="tool_firewall", action="allow", reason="authorized",

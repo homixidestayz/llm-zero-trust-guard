@@ -7,6 +7,7 @@ Run:  uvicorn examples.demo_vulnerable_app:app --reload --port 8000
 from __future__ import annotations
 
 import base64
+import os
 import re
 import sys
 from pathlib import Path
@@ -22,6 +23,7 @@ from guard import (
     SecurityContext,
     SecurityPolicyViolation,
     ZeroTrustGuard,
+    ApprovalStore,
     ZeroTrustMiddleware,
     ZeroTrustToolExecutor,
     EgressSanitizer,
@@ -142,7 +144,8 @@ class ChatRequest(BaseModel):
 
 def create_app(audit_logger: AuditLogger | None = None) -> FastAPI:
     audit_logger = audit_logger or AuditLogger()
-    executor = ZeroTrustToolExecutor(audit_logger)
+    executor = ZeroTrustToolExecutor(
+        audit_logger, ApprovalStore(os.getenv("GUARD_STATE_DB", ":memory:")))
     executor.register("get_order_status", get_order_status,
                       required_roles=["guest", "user", "admin"], max_calls=100,
                       authorize=owns_order)

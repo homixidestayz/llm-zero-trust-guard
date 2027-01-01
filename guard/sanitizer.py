@@ -12,6 +12,7 @@ import math
 import re
 import secrets
 import unicodedata
+from typing import Callable
 from collections import Counter
 
 from .exceptions import DataLeakageDetected, PromptInjectionDetected
@@ -117,7 +118,12 @@ class IngressSanitizer:
     """OWASP LLM01 defense. ``sanitize`` returns nonce-boundary-wrapped text
     or raises :class:`PromptInjectionDetected` (fail-closed)."""
 
-    def __init__(self, max_length: int = 8000):
+    def __init__(self, max_length: int = 8000,
+                 classifier: Callable[[str], float] | None = None,
+                 classifier_threshold: float = 0.8):
+        """``classifier``: optional local model returning injection probability 0..1."""
+        self.classifier = classifier
+        self.classifier_threshold = classifier_threshold
         self.max_length = max_length
         self.patterns = INGRESS_PATTERNS
 
@@ -161,6 +167,12 @@ class IngressSanitizer:
             folded = cleaned.translate(_CONFUSABLES)
             matched = [name for name, pat in self.patterns if pat.search(folded)]
             matched += self._heuristic_matches(folded)
+            if self.classifier and not matched:
+                score = self.classifier(cleaned)
+                if not 0.0 <= score <= 1.0:
+                    raise ValueError("classifier score outside 0..1")
+                if score >= self.classifier_threshold:
+                    matched.append("classifier")
             if matched:
                 return InspectionResult(
                     allowed=False, stage="ingress",
